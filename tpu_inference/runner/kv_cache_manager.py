@@ -40,7 +40,6 @@ from vllm.v1.core.single_type_kv_cache_manager import (
 )
 from vllm.v1.kv_cache_interface import (
     AttentionSpec,
-    FullAttentionSpec,
     KVCacheConfig,
     KVCacheLayerConfig,
     KVCacheSpec,
@@ -48,6 +47,8 @@ from vllm.v1.kv_cache_interface import (
     MLAAttentionSpec,
     SlidingWindowSpec,
 )
+# Compatibility alias: vLLM 0.34.0 names this AttentionSpec.
+FullAttentionSpec = AttentionSpec
 
 from tpu_inference import envs as tpu_envs
 from tpu_inference import utils

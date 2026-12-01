@@ -523,9 +523,10 @@ class TPUHybridKVCacheCoordinator(HybridKVCacheCoordinator):
                     apply_admission_cap=apply_admission_cap,
                 )
             else:
-                reservation = (manager.get_num_blocks_to_reserve(
-                    request.request_id, num_tokens)
-                               if apply_admission_cap else None)
+                _reserve = getattr(manager, "get_num_blocks_to_reserve", None)
+                reservation = (_reserve(request.request_id, num_tokens)
+                               if (apply_admission_cap and _reserve is not None)
+                               else None)
                 if reservation is not None:
                     needed = reservation
                 else:

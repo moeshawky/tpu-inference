@@ -234,9 +234,15 @@ class VllmModelWrapper:
         # By default load weights to the CPU device first. If we are running
         # under Pathways, this would cause weights to be loaded on a CPU-only
         # node, so we'll need to remove this context.
-        jax_context = jax.default_device(
-            jax.devices("cpu")
-            [0]) if not vllm_envs.VLLM_TPU_USING_PATHWAYS else nullcontext()
+        # Load weights on CPU when a CPU backend exists; on TPU-only systems
+        # (no CPU backend in JAX) fall back to the default (TPU) device.
+        if vllm_envs.VLLM_TPU_USING_PATHWAYS:
+            jax_context = nullcontext()
+        else:
+            try:
+                jax_context = jax.default_device(jax.devices("cpu")[0])
+            except (RuntimeError, ValueError, IndexError):
+                jax_context = nullcontext()
         # Load the vLLM model and wrap it into a new model whose forward
         # function can calculate the hidden_state and logits.
 

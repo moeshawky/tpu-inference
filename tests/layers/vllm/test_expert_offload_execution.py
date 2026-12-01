@@ -122,10 +122,17 @@ def _silu(x: float) -> float:
 
 
 def _expert_scalar_out(expert_id: int, x: float) -> float:
-    """_expert_forward with H=I=1, all weights == expert_id -> scalar."""
-    return float(
-        expert_id * _silu(expert_id * x) * expert_id * x
-    )  # down * silu(gate*x) * up * x
+    """_expert_forward with H=I=1, all weights == expert_id -> scalar (FP8-interpreted)."""
+    import torch
+    fp8_val = float(
+        torch.from_numpy(np.array([[expert_id]], dtype=np.uint8))
+        .view(torch.float8_e4m3fn)
+        .to(torch.float32)
+    )
+    g = fp8_val * x
+    u = fp8_val * x
+    silu = g * (1.0 / (1.0 + np.exp(-np.clip(g, -60, 60))))
+    return float(fp8_val * silu * u)
 
 
 @pytest.fixture
@@ -248,8 +255,12 @@ def test_expert_forward_reference(cpu_mesh):
 
 
 def test_fp8_to_f32_reinterpret():
-    """FP8 (uint8) bytes widen to float32 without loss of the byte pattern."""
+    """FP8 (uint8) bytes are correctly interpreted as E4M3FN values."""
+    import torch
     raw = np.array([[1, 2], [3, 4]], dtype=np.uint8)
     f32 = _fp8_to_f32(raw)
     assert f32.dtype == np.float32
-    assert np.array_equal(f32, raw.astype(np.float32))
+    expected = (
+        torch.from_numpy(raw).view(torch.float8_e4m3fn).to(torch.float32).numpy()
+    )
+    assert np.allclose(f32, expected)

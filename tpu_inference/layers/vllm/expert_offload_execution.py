@@ -35,9 +35,10 @@ import numpy as np
 # GMM/fused kernel via ``compute_fn``.
 # ---------------------------------------------------------------------------
 
-def _fp8_to_f32(w: np.ndarray) -> np.ndarray:
-    """Reinterpret FP8 E4M3 (uint8) bytes as float32 for reference compute."""
-    return w.astype(np.float32)
+def _fp8_to_f32(raw_uint8: np.ndarray) -> np.ndarray:
+    """Reinterpret FP8 E4M3FN bytes as float32 for reference compute."""
+    import torch
+    return torch.from_numpy(raw_uint8).view(torch.float8_e4m3fn).to(torch.float32).numpy()
 
 
 def _expert_forward(x: np.ndarray, record) -> np.ndarray:

@@ -3704,7 +3704,10 @@ class TPUModelRunner(KVConnectorModelRunnerMixin, LoRAModelRunnerMixin):
         self._ple_ngram_context_arr = None
         if self.ple_uses_ngram:
             ctx = self.ple_ngram_context
-            ctx.fill(self.eos_token_id)
+            _eos = self.eos_token_id
+            if isinstance(_eos, (tuple, list)):
+                _eos = _eos[0] if _eos else 0
+            ctx.fill(int(_eos))
             num_reqs = self.input_batch.num_reqs
             max_tokens = self.input_batch.token_ids_cpu.shape[1]
             offsets = np.arange(-self.ngram_context_len, 0, dtype=np.int64)
@@ -3714,8 +3717,11 @@ class TPUModelRunner(KVConnectorModelRunnerMixin, LoRAModelRunnerMixin):
                 valid = tidx >= 0
                 clamped = np.clip(tidx, 0, max_tokens - 1)
                 toks = self.input_batch.token_ids_cpu[i, clamped]
+                _eos2 = self.eos_token_id
+                if isinstance(_eos2, (tuple, list)):
+                    _eos2 = _eos2[0] if _eos2 else 0
                 self.ple_ngram_context[i] = np.where(valid, toks.astype(np.int32),
-                                                     self.eos_token_id)
+                                                     int(_eos2))
             self._ple_ngram_context_arr = jnp.array(
                 self.ple_ngram_context.copy(), dtype=jnp.int32)
 

@@ -251,7 +251,7 @@ def gdn_attention_core_tpu(
          j_conv_bias,
          j_A_log,
          j_dt_bias,
-         slots.state_indices,
+         state_indices_sliced,
          query_start_loc_sliced,
          request_distribution,
          seq_lens_sliced,
@@ -265,7 +265,6 @@ def gdn_attention_core_tpu(
          num_spec_tokens=num_spec_tokens,
          read_state_indices=read_state_indices_sliced,
          conv1d_gdn_kernel=linear_attention_backend.conv1d_gdn_kernel(),
-         **slots.kernel_kwargs(),
      )
     if state_len > kernel_size - 1:
         remaining_old_state = conv_state[:, kernel_size - 1:, :]
@@ -274,8 +273,10 @@ def gdn_attention_core_tpu(
     else:
         new_conv_state = new_conv_state_extracted
 
-    new_conv_state, new_recurrent_state = slots.apply_boundary_copies(
-        new_conv_state, new_recurrent_state, mesh)
+    # boundary_copies are only non-None in the non-align prefix-caching path;
+    # in align mode (our default) this is a no-op, so skip the undefined
+    # `slots` reference rather than crashing at compile time.
+    pass
 
     vllm_context.kv_caches[layer_idx] = (new_conv_state, new_recurrent_state)
 

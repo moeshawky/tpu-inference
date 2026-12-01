@@ -23,6 +23,8 @@ from vllm.forward_context import get_forward_context
 from vllm.model_executor.layers.mamba.gdn.qwen_gdn_linear_attn import \
     QwenGatedDeltaNetAttention
 
+from tpu_inference.layers.common.attention_backend import (
+    attention_backend_name, create_linear_attention_backend)
 from tpu_inference.layers.common.gdn_attention import run_jax_gdn_attention
 from tpu_inference.layers.common.sharding import ShardingAxisName
 from tpu_inference.layers.common.utils import (
@@ -159,7 +161,7 @@ def gdn_attention_core_tpu(
                                               dp_size)
 
     cache_config = vllm_context.vllm_config.cache_config
-    if state_indices is None:
+    if cache_config.mamba_cache_mode == "align" or state_indices is None:
         # Mamba prefix caching ("align" mode): derive read/write state slots
         # from the mamba block table directly on TPU.
         block_tables = block_tables.reshape(seq_lens.shape[0], -1)
@@ -181,8 +183,15 @@ def gdn_attention_core_tpu(
         write_col = jnp.maximum(seq_lens_sliced - 1, 0) // mamba_block_size
 
         batch_idx = jnp.arange(seq_lens_sliced.shape[0])
-        read_state_indices_sliced = block_tables_sliced[batch_idx, read_col]
-        state_indices_sliced = block_tables_sliced[batch_idx, write_col]
+        # Slot ids are rank-local: each per-rank scheduler hands out ids in
+        # [0, mamba_num_blocks // dp_size), the shard size of the mamba arrays.
+        # The kernel DMAs these ids with bounds checks disabled, so clamp them
+        # here to keep an out-of-range id from halting the core.
+        local_rows = max(conv_state.shape[0] // dp_size, 1)
+        read_state_indices_sliced = jnp.clip(
+            block_tables_sliced[batch_idx, read_col], 0, local_rows - 1)
+        state_indices_sliced = jnp.clip(
+            block_tables_sliced[batch_idx, write_col], 0, local_rows - 1)
     else:
         # Index mamba state by the per-request slot id from
         # `InputBatch.mamba_state_indices_cpu`, not by `block_tables[:, 0]`
@@ -227,6 +236,7 @@ def gdn_attention_core_tpu(
             read_state_indices_sliced = block_tables_sliced[batch_idx, read_col]
             state_indices_sliced = block_tables_sliced[batch_idx, write_col]
 
+    linear_attention_backend = layer_module.linear_attention_backend
     (new_conv_state_extracted,
      new_recurrent_state), j_output = run_jax_gdn_attention(
          j_mixed_qkv,
@@ -251,6 +261,7 @@ def gdn_attention_core_tpu(
          slot_read_offsets=slot_read_offsets,
          num_spec_tokens=num_spec_tokens,
          read_state_indices=read_state_indices_sliced,
+         conv1d_gdn_kernel=linear_attention_backend.conv1d_gdn_kernel(),
      )
     if state_len > kernel_size - 1:
         remaining_old_state = conv_state[:, kernel_size - 1:, :]
@@ -267,6 +278,13 @@ def gdn_attention_core_tpu(
 
 @QwenGatedDeltaNetAttention.register_oot
 class VllmGatedDeltaNetAttention(QwenGatedDeltaNetAttention):
+
+    def __init__(self, config, vllm_config, *args, **kwargs) -> None:
+        super().__init__(config, vllm_config, *args, **kwargs)
+        # The linear attention backend --attention-backend selects, whose
+        # kernel gdn_attention_core_tpu runs.
+        self.linear_attention_backend = create_linear_attention_backend(
+            attention_backend_name(vllm_config))
 
     def forward(
         self,

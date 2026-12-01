@@ -3,18 +3,20 @@
 from collections.abc import Iterable, Sequence
 from typing import Any
 
-from vllm.logger import init_logger
 from vllm.v1.core.block_pool import BlockPool
 from vllm.v1.core.kv_cache_coordinator import (HybridKVCacheCoordinator,
                                                KVCacheCoordinator)
 from vllm.v1.core.kv_cache_coordinator import \
     get_kv_cache_coordinator as orig_get_kv_cache_coordinator
 from vllm.v1.core.kv_cache_manager import KVCacheBlocks, KVCacheManager
+from vllm.v1.core.kv_cache_metrics import KVCacheMetricsCollector
 from vllm.v1.core.kv_cache_utils import BlockHash, KVCacheBlock
 from vllm.v1.core.single_type_kv_cache_manager import (
     CrossAttentionManager, get_manager_for_kv_cache_spec)
 from vllm.v1.kv_cache_interface import KVCacheConfig, MambaSpec
 from vllm.v1.request import Request, RequestStatus
+
+from tpu_inference.logger import init_logger
 
 logger = init_logger(__name__)
 
@@ -39,13 +41,25 @@ logger = init_logger(__name__)
 #    - Non-DP Serving (DP=1):
 #      Runs in the same process where KVCacheManager registered the total capacity via
 #      set_mamba_num_blocks().
+#    - Multi-process serving (Ray / multiproc executor): the runner is not in the
+#      engine-core process, so the TPU executors mix in `MambaPoolSyncExecutorMixin`,
+#      which fetches the allocated row count from the workers right after
+#      `initialize_from_config` (before the scheduler is built) and writes it to the
+#      same two places plus `kv_cache_config.mamba_num_blocks`.
 #
 # 3. CONSUMER (TPUHybridKVCacheCoordinator):
-#    Resolves mamba_num_blocks directly from get_mamba_num_blocks() (or an explicit
-#    argument) and initializes an independent Mamba BlockPool, failing fast if not set.
+#    Resolves mamba_num_blocks from an explicit argument, `kv_cache_config`, or
+#    get_mamba_num_blocks(), and initializes an independent Mamba BlockPool;
+#    fails fast if none of them is known.
 # ==============================================================================
 _HOOKS_INSTALLED: bool = False
 _GLOBAL_MAMBA_NUM_BLOCKS: int | None = None
+
+# Mamba blocks reserved per request in align mode (prefix caching): one for
+# the state a request generates from, the rest for the prefix checkpoints it
+# leaves behind for later requests to resume from. Override per-run with
+# `--additional-config '{"custom_mamba_cache_multiplier": N}'`.
+DEFAULT_MAMBA_CACHE_MULTIPLIER = 8
 
 
 def set_mamba_num_blocks(num_blocks: int) -> None:
@@ -57,6 +71,36 @@ def set_mamba_num_blocks(num_blocks: int) -> None:
 def get_mamba_num_blocks() -> int | None:
     """Get the registered Mamba block pool capacity."""
     return _GLOBAL_MAMBA_NUM_BLOCKS
+
+
+def mamba_blocks_per_request(vllm_config: Any,
+                             is_align_mode: bool) -> tuple[int, int]:
+    """Return `(min_blocks_per_req, blocks_per_req)` for the compact mamba pool.
+
+    Every request keeps one resident slot per speculative position
+    (`num_spec + 1`), plus one more in align mode for the state it generates
+    from. Align mode also reserves `custom_mamba_cache_multiplier` (default
+    `DEFAULT_MAMBA_CACHE_MULTIPLIER`) slots per request for prefix
+    checkpoints, never fewer than the resident minimum.
+    """
+    num_spec = 0
+    if vllm_config.speculative_config is not None:
+        num_spec = vllm_config.speculative_config.num_speculative_tokens
+    min_blocks_per_req = num_spec + 1 + (1 if is_align_mode else 0)
+    if not is_align_mode:
+        return min_blocks_per_req, min_blocks_per_req
+    multiplier = int(
+        vllm_config.additional_config.get("custom_mamba_cache_multiplier",
+                                          DEFAULT_MAMBA_CACHE_MULTIPLIER))
+    return min_blocks_per_req, max(multiplier, min_blocks_per_req)
+
+
+def mamba_pool_size(max_num_reqs: int, blocks_per_req: int,
+                    divisor: int) -> int:
+    """`max_num_reqs * blocks_per_req` slots plus the null block, rounded up to
+    a multiple of the sharding `divisor` so per-device shards are equal."""
+    blocks = max_num_reqs * blocks_per_req + 1
+    return ((blocks + divisor - 1) // divisor) * divisor
 
 
 def is_mamba_spec(spec: Any) -> bool:
@@ -73,6 +117,69 @@ def is_mamba_group(group: Any) -> bool:
     """Check if a KV cache group contains Mamba layers."""
     spec = getattr(group, "kv_cache_spec", group)
     return is_mamba_spec(spec)
+
+
+class MambaBlockPool(BlockPool):
+    """The decoupled mamba pool, shared by every mamba kv-cache group.
+
+    When there is more than one mamba group the coordinator mirrors them onto
+    this pool's ids (see MirrorMambaBlockPool), and `primary_group_id` is the
+    group those shared cache entries are keyed to.
+    """
+
+    def __init__(self, *args, primary_group_id: int | None = None, **kwargs):
+        super().__init__(*args, **kwargs)
+        # When mamba groups are mirrored, every group's cache entry is keyed
+        # to this one group id
+        self.primary_group_id = primary_group_id
+        # A one-slot buffer holding the block the
+        # primary mamba group most recently pulled off the free queue
+        self._last_allocation: list[KVCacheBlock] = []
+
+    def replay_last_allocation(self, num_blocks: int) -> list[KVCacheBlock]:
+        """Hand a mirrored group the ids the primary group just allocated."""
+        if num_blocks != len(self._last_allocation):
+            raise AssertionError(
+                f"Mirrored mamba group asked for {num_blocks} blocks but the "
+                f"primary group just allocated {len(self._last_allocation)}. "
+                f"The groups are no longer in lockstep; mirroring would alias "
+                f"unrelated state.")
+        for block in self._last_allocation:
+            block.ref_cnt += 1
+        return list(self._last_allocation)
+
+    def _canonical_group_ids(self, kv_cache_group_ids: list[int]) -> list[int]:
+        if self.primary_group_id is None:
+            return kv_cache_group_ids
+        return [self.primary_group_id] * len(kv_cache_group_ids)
+
+    def get_new_blocks(self, num_blocks: int) -> list[KVCacheBlock]:
+        blocks = super().get_new_blocks(num_blocks)
+        self._last_allocation = list(blocks)
+        return blocks
+
+    def get_cached_block(self, block_hash: BlockHash,
+                         kv_cache_group_ids: list[int]):
+        return super().get_cached_block(
+            block_hash, self._canonical_group_ids(kv_cache_group_ids))
+
+
+class MirrorMambaBlockPool:
+    """A secondary mamba group's view of the primary group's block pool.
+    """
+
+    def __init__(self, primary: MambaBlockPool):
+        self._primary = primary
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._primary, name)
+
+    def get_new_blocks(self, num_blocks: int) -> list[KVCacheBlock]:
+        return self._primary.replay_last_allocation(num_blocks)
+
+    def cache_full_blocks(self, *args, **kwargs) -> None:
+        # The primary group cached these blocks under the shared key already
+        return None
 
 
 class TPUDualBlockPool(BlockPool):
@@ -193,11 +300,37 @@ class TPUHybridKVCacheCoordinator(HybridKVCacheCoordinator):
     def __init__(
         self,
         kv_cache_config: KVCacheConfig,
+        max_model_len: int,
+        max_in_flight_tokens: int,
+        use_eagle: bool,
+        enable_caching: bool,
+        enable_kv_cache_events: bool,
+        dcp_world_size: int,
+        pcp_world_size: int,
+        scheduler_block_size: int,
+        hash_block_size: int,
+        metrics_collector: KVCacheMetricsCollector | None = None,
+        num_prefill_lookahead: int = 0,
         *args,
         mamba_num_blocks: int | None = None,
         **kwargs,
     ):
-        super().__init__(kv_cache_config, *args, **kwargs)
+        super().__init__(
+            kv_cache_config,
+            max_model_len,
+            max_in_flight_tokens,
+            use_eagle,
+            enable_caching,
+            enable_kv_cache_events,
+            dcp_world_size=dcp_world_size,
+            pcp_world_size=pcp_world_size,
+            scheduler_block_size=scheduler_block_size,
+            hash_block_size=hash_block_size,
+            metrics_collector=metrics_collector,
+            num_prefill_lookahead=num_prefill_lookahead,
+            *args,
+            **kwargs,
+        )
 
         # Base __init__ initialized self.block_pool with kv_cache_config.num_blocks (Attention pool)
         self.attention_block_pool = self.block_pool
@@ -220,11 +353,16 @@ class TPUHybridKVCacheCoordinator(HybridKVCacheCoordinator):
 
         # Resolve mamba_num_blocks
         if mamba_num_blocks is None:
+            mamba_num_blocks = getattr(kv_cache_config, "mamba_num_blocks",
+                                       None)
+        if mamba_num_blocks is None:
             mamba_num_blocks = get_mamba_num_blocks()
         if mamba_num_blocks is None:
             raise ValueError(
-                "[TPUHybridKVCacheCoordinator] mamba_num_blocks must be registered "
-                "via set_mamba_num_blocks().")
+                "[TPUHybridKVCacheCoordinator] mamba_num_blocks must be "
+                "registered via set_mamba_num_blocks() or carried by "
+                "kv_cache_config; the model runner's pool size never reached "
+                "this process.")
         self.mamba_num_blocks = int(mamba_num_blocks)
 
         logger.info(
@@ -234,16 +372,30 @@ class TPUHybridKVCacheCoordinator(HybridKVCacheCoordinator):
             self.mamba_num_blocks,
             sorted(self.mamba_group_ids),
         )
+        self.mirror_mamba_groups = len(self.mamba_group_ids) > 1
+        self.primary_mamba_group_id = min(self.mamba_group_ids)
 
         # Allocate dedicated Mamba block pool
-        self.mamba_block_pool = BlockPool(
+        self.mamba_block_pool = MambaBlockPool(
             num_gpu_blocks=self.mamba_num_blocks,
-            enable_caching=self.enable_caching,
+            enable_caching=enable_caching,
             hash_block_size=self.hash_block_size,
             enable_kv_cache_events=self.attention_block_pool.
             enable_kv_cache_events,
             metrics_collector=self.attention_block_pool.metrics_collector,
+            primary_group_id=(self.primary_mamba_group_id
+                              if self.mirror_mamba_groups else None),
         )
+        self._mirror_pool = (MirrorMambaBlockPool(self.mamba_block_pool)
+                             if self.mirror_mamba_groups else None)
+        if self.mirror_mamba_groups:
+            logger.info(
+                "[TPUHybridKVCacheCoordinator] Mirroring %d mamba groups onto "
+                "group %d's block ids: the %d-block pool now holds %d "
+                "checkpoints instead of %d.", len(self.mamba_group_ids),
+                self.primary_mamba_group_id, self.mamba_num_blocks,
+                self.mamba_num_blocks,
+                self.mamba_num_blocks // len(self.mamba_group_ids))
 
         # Unify null_block instance across both pools so TPUDualBlockPool,
         # attention pool, and Mamba managers share the exact same null block.
@@ -252,17 +404,18 @@ class TPUHybridKVCacheCoordinator(HybridKVCacheCoordinator):
         # Re-bind Mamba managers to mamba_block_pool
         new_managers = list(self.single_type_managers)
         for i in self.mamba_group_ids:
-            old_mgr = self.single_type_managers[i]
+            pool = self.mamba_block_pool
+            if self.mirror_mamba_groups and i != self.primary_mamba_group_id:
+                pool = self._mirror_pool
             new_managers[i] = get_manager_for_kv_cache_spec(
                 kv_cache_spec=kv_cache_config.kv_cache_groups[i].kv_cache_spec,
-                max_in_flight_tokens=getattr(old_mgr, "max_in_flight_tokens",
-                                             128),
-                max_model_len=self.max_model_len,
-                block_pool=self.mamba_block_pool,
-                enable_caching=self.enable_caching,
+                max_in_flight_tokens=max_in_flight_tokens,
+                max_model_len=max_model_len,
+                block_pool=pool,
+                enable_caching=enable_caching,
                 kv_cache_group_id=i,
-                dcp_world_size=getattr(self, "dcp_world_size", 1),
-                pcp_world_size=getattr(self, "pcp_world_size", 1),
+                dcp_world_size=dcp_world_size,
+                pcp_world_size=pcp_world_size,
                 scheduler_block_size=self.scheduler_block_size,
                 needs_kv_cache_zeroing=self.kv_cache_config.
                 needs_kv_cache_zeroing,
@@ -270,10 +423,11 @@ class TPUHybridKVCacheCoordinator(HybridKVCacheCoordinator):
         self.single_type_managers = tuple(new_managers)
 
         for i in self.mamba_group_ids:
-            assert self.single_type_managers[
-                i].block_pool is self.mamba_block_pool, (
-                    f"Manager {i} block_pool was not re-bound to mamba_block_pool!"
-                )
+            expected = self.mamba_block_pool
+            if self.mirror_mamba_groups and i != self.primary_mamba_group_id:
+                expected = self._mirror_pool
+            assert self.single_type_managers[i].block_pool is expected, (
+                f"Manager {i} block_pool was not re-bound to the mamba pool!")
         for i in self.attention_group_ids:
             assert self.single_type_managers[
                 i].block_pool is self.attention_block_pool, (
@@ -301,9 +455,14 @@ class TPUHybridKVCacheCoordinator(HybridKVCacheCoordinator):
         apply_admission_cap: bool = False,
         watermark_blocks: int = 0,
         reserved_blocks: int = 0,
+        prefill_end: int = 0,
     ) -> bool:
         attn_blocks_needed = 0
         mamba_blocks_needed = 0
+        # Mirror upstream: under dense retention every chunk publishes a
+        # state, so `prefill_end` is ignored.
+        if self.retention_interval != 0:
+            prefill_end = 0
 
         for i, manager in enumerate(self.single_type_managers):
             is_mamba = i in self.mamba_group_ids
@@ -326,9 +485,14 @@ class TPUHybridKVCacheCoordinator(HybridKVCacheCoordinator):
                     num_local_computed_tokens,
                     num_tokens_main_model,
                     apply_admission_cap=apply_admission_cap,
+                    prefill_end=prefill_end,
                 )
 
             if is_mamba:
+                # Mirrored groups reuse the primary's ids
+                if (self.mirror_mamba_groups
+                        and i != self.primary_mamba_group_id):
+                    continue
                 mamba_blocks_needed += needed
             else:
                 attn_blocks_needed += needed
@@ -354,9 +518,12 @@ class TPUHybridKVCacheCoordinator(HybridKVCacheCoordinator):
         num_local_computed_tokens: int,
         num_tokens_main_model: int,
         apply_admission_cap: bool = False,
+        prefill_end: int = 0,
     ) -> int:
         """Returns attention blocks needed. Used by scheduler for in-flight prefill reservation."""
         num_blocks_to_allocate = 0
+        if self.retention_interval != 0:
+            prefill_end = 0
         for i, manager in enumerate(self.single_type_managers):
             if i in self.mamba_group_ids:
                 continue
@@ -379,6 +546,7 @@ class TPUHybridKVCacheCoordinator(HybridKVCacheCoordinator):
                     num_local_computed_tokens,
                     num_tokens_main_model,
                     apply_admission_cap=apply_admission_cap,
+                    prefill_end=prefill_end,
                 )
         return num_blocks_to_allocate
 
@@ -399,6 +567,7 @@ class TPUKVCacheManager(KVCacheManager):
         full_sequence_must_fit: bool = False,
         reserved_blocks: int = 0,
         has_scheduled_reqs: bool = True,
+        skip_zeroing_group_ids: tuple[int, ...] = (),
     ) -> KVCacheBlocks | None:
         if not isinstance(self.coordinator, TPUHybridKVCacheCoordinator):
             return super().allocate_slots(
@@ -413,6 +582,7 @@ class TPUKVCacheManager(KVCacheManager):
                 full_sequence_must_fit=full_sequence_must_fit,
                 reserved_blocks=reserved_blocks,
                 has_scheduled_reqs=has_scheduled_reqs,
+                skip_zeroing_group_ids=skip_zeroing_group_ids,
             )
 
         if num_new_tokens == 0 and num_external_computed_tokens == 0:
@@ -439,6 +609,10 @@ class TPUKVCacheManager(KVCacheManager):
         ):
             watermark_blocks = self.watermark_blocks
 
+        # Matches the scheduler's own prefill boundary: `num_tokens - 1`
+        # extends it to resumed requests replaying their output tokens.
+        prefill_end = max(request.num_prompt_tokens, request.num_tokens - 1)
+
         if full_sequence_must_fit:
             full_num_tokens = min(request.num_tokens, self.max_model_len)
             can_fit = self.coordinator.can_allocate_tokens(
@@ -452,6 +626,7 @@ class TPUKVCacheManager(KVCacheManager):
                 apply_admission_cap=True,
                 watermark_blocks=watermark_blocks,
                 reserved_blocks=0,
+                prefill_end=prefill_end,
             )
             if not can_fit:
                 return None
@@ -478,6 +653,7 @@ class TPUKVCacheManager(KVCacheManager):
             apply_admission_cap=False,
             watermark_blocks=watermark_blocks,
             reserved_blocks=reserved_blocks,
+            prefill_end=prefill_end,
         )
         if not can_fit:
             return None
@@ -489,6 +665,7 @@ class TPUKVCacheManager(KVCacheManager):
                 new_computed_blocks=new_computed_block_list,
                 num_local_computed_tokens=num_local_computed_tokens,
                 num_external_computed_tokens=num_external_computed_tokens,
+                skip_zeroing_group_ids=skip_zeroing_group_ids,
             )
 
         new_blocks = self.coordinator.allocate_new_blocks(
@@ -520,6 +697,59 @@ def tpu_get_kv_cache_coordinator(
     if enable_caching and has_mamba:
         return TPUHybridKVCacheCoordinator(kv_cache_config, *args, **kwargs)
     return orig_get_kv_cache_coordinator(kv_cache_config, *args, **kwargs)
+
+
+def propagate_mamba_num_blocks(rpc_owner: Any, kv_cache_config: Any,
+                               vllm_config: Any) -> int | None:
+    """Fetch the mamba pool size the workers allocated (via
+    `rpc_owner.collective_rpc`) and publish it in the engine-core process.
+    Returns None when the model has no mamba layers."""
+    if not any(is_mamba_group(g) for g in kv_cache_config.kv_cache_groups):
+        return None
+    reported = [
+        v for v in rpc_owner.collective_rpc("get_mamba_num_blocks")
+        if v is not None
+    ]
+    if not reported:
+        raise ValueError(
+            "[tpu_inference] No worker reported a compact mamba pool size "
+            "for a model with mamba layers; the scheduler cannot size its "
+            "mamba block pool.")
+    if len(set(reported)) != 1:
+        raise ValueError(
+            "[tpu_inference] Workers disagree on the compact mamba pool "
+            f"size: {reported}. The scheduler cannot size its mamba block "
+            "pool consistently.")
+    mamba_num_blocks = int(reported[0])
+    vllm_config.cache_config.mamba_num_blocks = mamba_num_blocks
+    kv_cache_config.mamba_num_blocks = mamba_num_blocks
+    set_mamba_num_blocks(mamba_num_blocks)
+    logger.info(
+        "[tpu_inference] mamba_num_blocks=%d propagated from %d worker(s) "
+        "to the engine core.", mamba_num_blocks, len(reported))
+    return mamba_num_blocks
+
+
+class MambaPoolSyncExecutorMixin:
+    """Publish the workers' allocated mamba pool size in the engine-core
+    process as soon as the caches exist: `initialize_from_config` runs there
+    after every worker has allocated and before the scheduler is built."""
+
+    def initialize_from_config(self, kv_cache_configs: Any) -> None:
+        super().initialize_from_config(kv_cache_configs)
+        if kv_cache_configs:
+            propagate_mamba_num_blocks(self, kv_cache_configs[0],
+                                       self.vllm_config)
+
+
+def maybe_install_hybrid_coordinator_hooks(vllm_config: Any) -> None:
+    """Install the hooks when mamba prefix caching (align mode) is on. Called
+    from the executors' `_init_executor`, which runs in the engine-core
+    process; the platform config hook does not."""
+    cache_config = vllm_config.cache_config
+    if (cache_config.enable_prefix_caching
+            and getattr(cache_config, "mamba_cache_mode", "none") == "align"):
+        install_hybrid_coordinator_hooks(vllm_config)
 
 
 def install_hybrid_coordinator_hooks(vllm_config: Any | None = None) -> None:

@@ -941,6 +941,24 @@ class TPUModelRunner(KVConnectorModelRunnerMixin, LoRAModelRunnerMixin):
         self.eos_token_id = runner_utils.get_eos_token_id(self.model_config)
         self.pad_token_id = runner_utils.get_pad_token_id(self.model_config)
 
+        # PLE (per-layer embeddings) support for Qwen4Exp.
+        hf_cfg = getattr(self.model_config, "hf_config", None)
+        text_cfg = getattr(hf_cfg, "text_config", hf_cfg)
+        self.ple_layer_ids = list(getattr(text_cfg, "ple_layer_ids", None) or [])
+        self.ple_uses_ngram = bool(self.ple_layer_ids)
+        self.ngram_size = int(getattr(text_cfg, "ngram_size", 3) or 3)
+        self.ngram_context_len = (self.ngram_size - 1) if self.ple_uses_ngram else 0
+        self.ple_global_scale = float(getattr(text_cfg, "ple_global_scale", 1.0))
+        if self.ple_uses_ngram:
+            self.ple_ngram_context = np.full(
+                (self.max_num_reqs, self.ngram_context_len),
+                self.eos_token_id, dtype=np.int32)
+            self.ple_query_start_loc = np.zeros(
+                (self.max_num_reqs + 1,), dtype=np.int32)
+        else:
+            self.ple_ngram_context = None
+            self.ple_query_start_loc = None
+
     def _init_random(self):
         if self.model_config.seed is None:
             self.model_config.seed = 0
@@ -2056,6 +2074,7 @@ class TPUModelRunner(KVConnectorModelRunnerMixin, LoRAModelRunnerMixin):
                          self.is_first_rank,
                          self.is_last_rank,
                          shared_attention_metadata=shared_attn_metadata,
+                         ngram_context=self._ple_ngram_context_arr,
                      )
             if not self.is_last_rank:
                 assert isinstance(hidden_states, JaxIntermediateTensors)
@@ -3680,6 +3699,25 @@ class TPUModelRunner(KVConnectorModelRunnerMixin, LoRAModelRunnerMixin):
         query_start_loc = metadata["query_start_loc"]
         seq_lens = metadata["seq_lens"]
         logits_indices = metadata["logits_indices"]
+
+        # Build host-side PLE ngram_context (TPU-specific adapter).
+        self._ple_ngram_context_arr = None
+        if self.ple_uses_ngram:
+            ctx = self.ple_ngram_context
+            ctx.fill(self.eos_token_id)
+            num_reqs = self.input_batch.num_reqs
+            max_tokens = self.input_batch.token_ids_cpu.shape[1]
+            offsets = np.arange(-self.ngram_context_len, 0, dtype=np.int64)
+            for i in range(num_reqs):
+                ce = int(self.input_batch.num_computed_tokens_cpu[i])
+                tidx = ce + offsets
+                valid = tidx >= 0
+                clamped = np.clip(tidx, 0, max_tokens - 1)
+                toks = self.input_batch.token_ids_cpu[i, clamped]
+                self.ple_ngram_context[i] = np.where(valid, toks.astype(np.int32),
+                                                     self.eos_token_id)
+            self._ple_ngram_context_arr = jnp.array(
+                self.ple_ngram_context.copy(), dtype=jnp.int32)
 
         # The host-side `num_computed_tokens_cpu` assumes all speculatively
         # proposed tokens from the previous step were accepted. Subtract the

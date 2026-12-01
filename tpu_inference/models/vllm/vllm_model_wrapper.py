@@ -413,6 +413,7 @@ class VllmModelWrapper:
             is_first_rank: bool = True,
             is_last_rank: bool = True,
             shared_attention_metadata: SharedAttentionMetadata | None = None,
+            ngram_context: jax.Array | None = None,
             *args,
         ) -> Tuple[List[jax.Array], jax.Array, List[jax.Array]] | Tuple[
                 List[jax.Array], jax.Array, List[jax.Array], jax.Array]:
@@ -445,11 +446,23 @@ class VllmModelWrapper:
                 output_from_torch = torch.func.functional_call(
                     self.model,
                     torch_view(params_and_buffers),
+                    # Resolve the attention query_start_loc (PLE uses it for
+                    # per-token request mapping). attn_metadata may be a dict
+                    # on the DP path; take the first in that case.
+                    _am = attn_metadata
+                    if isinstance(_am, dict):
+                        _am = next(iter(_am.values()))
+                    _qsl = getattr(_am, "query_start_loc", None)
+                    _qsl_torch = torch_view(_qsl) if _qsl is not None else None
+                    _nc_torch = (torch_view(ngram_context)
+                                 if ngram_context is not None else None)
                     kwargs={
                         "input_ids": torch_view(input_ids),
                         "positions": torch_view(input_positions),
                         "intermediate_tensors": intermediate_tensors,
                         "inputs_embeds": torch_view(input_embeds),
+                        "query_start_loc": _qsl_torch,
+                        "ngram_context": _nc_torch,
                     },
                     tie_weights=False,
                 )

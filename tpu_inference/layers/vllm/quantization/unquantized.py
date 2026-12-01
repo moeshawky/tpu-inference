@@ -116,6 +116,31 @@ def _host_numpy_view(tensor: torch.Tensor) -> Optional[np.ndarray]:
     return t.view(torch.uint8).numpy().view(jax_dtype)
 
 
+def _pathways_device_put(tensor: torch.Tensor,
+                         sharding: NamedSharding) -> jax.Array:
+    """Puts a CPU tensor at `sharding` under Pathways, in its own dtype.
+
+    Sends the tensor's native bytes (1 byte/element for fp8, 2 for bf16)
+    instead of widening it to float32 on the host and casting back on device,
+    which costs host CPU time plus 4x (fp8) or 2x (bf16) the host-to-device
+    bytes. Tensors without a zero-copy view (0-dim or non-contiguous) fall back
+    to the float32 path. Values are bit-identical either way.
+
+    The view leaves `tensor`'s storage non-resizable (see `_host_numpy_view`),
+    so free it with fp8's `_free_torch_storage`, not `resize_(0)`.
+    """
+    np_view = _host_numpy_view(tensor)
+    if np_view is None:
+        dtype = to_jax_dtype(tensor.dtype)
+        np_tensor = tensor.detach().cpu().to(torch.float32).numpy()
+        return jax.device_put(np_tensor, sharding).astype(dtype)
+    array = jax.device_put(np_view, sharding)
+    # np_view aliases the torch storage and callers free that storage as soon
+    # as this returns, so the asynchronous copy has to be forced here.
+    jax.block_until_ready(array)
+    return array
+
+
 def _load_weight_on_host(tensor: torch.Tensor,
                          sharding: NamedSharding) -> Optional[jax.Array]:
     """Build the sharded array straight from host memory, or None if we can't.
@@ -232,9 +257,7 @@ def _load_weight_for_layer(
         )
 
     # Pathways real-weight path
-    dtype = to_jax_dtype(tensor.dtype)
-    np_tensor = tensor.detach().cpu().to(torch.float32).numpy()
-    return jax.device_put(np_tensor, sharding).astype(dtype)
+    return _pathways_device_put(tensor, sharding)
 
 
 def _prefix_matches(prefix: str, patterns: Sequence[str]) -> bool:
@@ -406,6 +429,10 @@ class VllmUnquantizedLinearMethod(vllm_linear.UnquantizedLinearMethod,
             PartitionSpec(*self.linear_config.weight_sharding[::-1]))
         weight = _load_weight_for_layer(layer, "weight", loading_sharding)
         weight = jnp.transpose(weight)
+
+        # fp8 imports this module, so it can only be imported lazily.
+        from tpu_inference.layers.vllm.quantization.fp8 import \
+            _free_torch_storage
 
         # Free CPU memory immediately
         _release_cpu_storage(layer.weight)
@@ -709,6 +736,10 @@ class VllmUnquantizedFusedMoEMethod(UnquantizedFusedMoEMethod,
         ep_sharding = NamedSharding(self.mesh, P(ShardingAxisName.EXPERT))
         w13_weight = _load_weight_for_layer(layer, "w13_weight", ep_sharding)
         w2_weight = _load_weight_for_layer(layer, "w2_weight", ep_sharding)
+        # fp8 imports this module, so it can only be imported lazily.
+        from tpu_inference.layers.vllm.quantization.fp8 import \
+            _free_torch_storage
+
         # Free CPU memory immediately
         _release_cpu_storage(layer.w13_weight)
         _release_cpu_storage(layer.w2_weight)

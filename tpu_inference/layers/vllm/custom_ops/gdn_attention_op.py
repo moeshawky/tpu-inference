@@ -23,9 +23,12 @@ from vllm.forward_context import get_forward_context
 from vllm.model_executor.layers.mamba.gdn.qwen_gdn_linear_attn import \
     QwenGatedDeltaNetAttention
 
+from tpu_inference.core.mamba_prefix_caching import \
+    mamba_prefix_caching_enabled
 from tpu_inference.layers.common.attention_backend import (
     attention_backend_name, create_linear_attention_backend)
-from tpu_inference.layers.common.gdn_attention import run_jax_gdn_attention
+from tpu_inference.layers.common.gdn_attention import (resolve_gdn_state_slots,
+                                                       run_jax_gdn_attention)
 from tpu_inference.layers.common.sharding import ShardingAxisName
 from tpu_inference.layers.common.utils import (
     reorder_concatenated_tensor_for_sharding, truncate_sharded_tensor)
@@ -248,7 +251,7 @@ def gdn_attention_core_tpu(
          j_conv_bias,
          j_A_log,
          j_dt_bias,
-         state_indices_sliced,
+         slots.state_indices,
          query_start_loc_sliced,
          request_distribution,
          seq_lens_sliced,
@@ -262,6 +265,7 @@ def gdn_attention_core_tpu(
          num_spec_tokens=num_spec_tokens,
          read_state_indices=read_state_indices_sliced,
          conv1d_gdn_kernel=linear_attention_backend.conv1d_gdn_kernel(),
+         **slots.kernel_kwargs(),
      )
     if state_len > kernel_size - 1:
         remaining_old_state = conv_state[:, kernel_size - 1:, :]
@@ -269,6 +273,9 @@ def gdn_attention_core_tpu(
             [new_conv_state_extracted, remaining_old_state], axis=1)
     else:
         new_conv_state = new_conv_state_extracted
+
+    new_conv_state, new_recurrent_state = slots.apply_boundary_copies(
+        new_conv_state, new_recurrent_state, mesh)
 
     vllm_context.kv_caches[layer_idx] = (new_conv_state, new_recurrent_state)
 

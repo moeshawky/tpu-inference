@@ -45,10 +45,10 @@ from vllm.v1.kv_cache_interface import (
     KVCacheSpec,
     MambaSpec,
     MLAAttentionSpec,
-    SlidingWindowSpec,
 )
-# Compatibility alias: vLLM 0.34.0 names this AttentionSpec.
+# Compatibility aliases: vLLM 0.34.0 has no separate FullAttention/SlidingWindow specs.
 FullAttentionSpec = AttentionSpec
+SlidingWindowSpec = AttentionSpec
 
 from tpu_inference import envs as tpu_envs
 from tpu_inference import utils

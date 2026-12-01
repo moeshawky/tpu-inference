@@ -15,6 +15,7 @@
 import jax
 import torch
 import torchax
+from contextlib import nullcontext
 from jax.sharding import Mesh, NamedSharding, PartitionSpec
 from torch.utils import _pytree as pytree
 from torchax.interop import jax_view, torch_view
@@ -74,14 +75,22 @@ def shard_model_to_tpu(model: torch.nn.Module,
         torch.func.functional_call
     """
 
-    with jax.default_device(jax.devices("cpu")[0]):
+    # On TPU-only systems there is no JAX CPU backend; fall back to the
+    # default (TPU) device so weight sharding still proceeds.
+    try:
+        _cpu_dev = jax.devices("cpu")[0]
+        _ctx = jax.default_device(_cpu_dev)
+    except (RuntimeError, ValueError, IndexError):
+        _cpu_dev = None
+        _ctx = nullcontext()
+    with _ctx:
         _shard_module_to_tpu(model, mesh)
 
         params, buffers = _extract_all_params_buffers(model)
 
         # For other weight tensors, repliate them on all the TPU chips.
         params, buffers = pytree.tree_map_only(
-            _tensor_is_in_cpu,
+            (lambda t: _tensor_is_in_cpu(t, _cpu_dev)),
             lambda tensor: _shard_tensor_to_tpu_replicated(tensor, mesh),
             (params, buffers))
 
@@ -104,12 +113,15 @@ def _extract_all_params_buffers(model: torch.nn.Module):
     return dict(model.named_parameters()), dict(model.named_buffers())
 
 
-def _tensor_is_in_cpu(tensor: torch.tensor) -> bool:
+def _tensor_is_in_cpu(tensor: torch.tensor, cpu_dev=None) -> bool:
     # Check if a tensor haven't been converted to torchax tensor.
     if not isinstance(tensor, torchax.tensor.Tensor):
         return True
+    if cpu_dev is None:
+        # No CPU backend (TPU-only): tensors are never "in CPU".
+        return False
     # Check if torchax tensor is still in CPU.
-    return tensor.jax_device == jax.devices('cpu')[0]
+    return tensor.jax_device == cpu_dev
 
 
 def _convert_to_torchax_and_shard(tensor: torch.Tensor,

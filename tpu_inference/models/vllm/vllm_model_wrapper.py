@@ -443,19 +443,16 @@ class VllmModelWrapper:
                     self.model, lora_metadata, self.vllm_config.lora_config)
                 if not is_first_rank:
                     intermediate_tensors = intermediate_tensors.to_torch()
+                _am = attn_metadata
+                if isinstance(_am, dict):
+                    _am = next(iter(_am.values()))
+                _qsl = getattr(_am, "query_start_loc", None)
+                _qsl_torch = torch_view(_qsl) if _qsl is not None else None
+                _nc_torch = (torch_view(ngram_context)
+                             if ngram_context is not None else None)
                 output_from_torch = torch.func.functional_call(
                     self.model,
                     torch_view(params_and_buffers),
-                    # Resolve the attention query_start_loc (PLE uses it for
-                    # per-token request mapping). attn_metadata may be a dict
-                    # on the DP path; take the first in that case.
-                    _am = attn_metadata
-                    if isinstance(_am, dict):
-                        _am = next(iter(_am.values()))
-                    _qsl = getattr(_am, "query_start_loc", None)
-                    _qsl_torch = torch_view(_qsl) if _qsl is not None else None
-                    _nc_torch = (torch_view(ngram_context)
-                                 if ngram_context is not None else None)
                     kwargs={
                         "input_ids": torch_view(input_ids),
                         "positions": torch_view(input_positions),
